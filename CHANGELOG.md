@@ -19,6 +19,10 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     is still uploaded.
 - `h5py` dependency.
 - Added optional `start-date` and `end-date` filters to the `time_series` workflow.
+- `hdf5/`: `waterMask` in `geometryGeo.h5` (ASF water-mask tiles); `intercept`, `interceptStd`, `residue` in
+  `velocity.h5`; MintPy/HyP3 metadata (HEADING, CENTER_LINE_UTC, EARTH_RADIUS, HEIGHT, STARTING_RANGE,
+  CENTER_INCIDENCE_ANGLE, LAT/LON_REF1-4, RLOOKS/ALOOKS, DATE12, P_BASELINE_TOP/BOTTOM_HDR, ...) in every file.
+  The product keeps `elevation.dem.rsc` for the looks.
 
 ### Changed
 - `scripts/preview.py` moved into `src/srg/postprocess.py` so the HyP3 job can call it.
