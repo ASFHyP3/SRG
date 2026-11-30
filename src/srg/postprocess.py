@@ -190,15 +190,26 @@ def load_product(product_dir: Path, wavelength: float = WAVELENGTH_S1) -> SrgPro
     )
 
 
-def linear_fit(dates: list, displacement: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per-pixel OLS line to a displacement time series: velocity and its standard error (m/yr)."""
+def linear_fit(dates: list, displacement: np.ndarray) -> dict[str, np.ndarray]:
+    """Per-pixel OLS line to a displacement time series, as the MintPy velocity.h5 datasets.
+
+    velocity, velocityStd in m/yr; intercept, interceptStd in m at the first date; residue = sqrt(sum resid^2) in m.
+    """
     t = np.array([(d - dates[0]).days for d in dates], dtype=np.float64) / 365.25
     tc = t - t.mean()
     disp = displacement.astype(np.float64)
-    slope = np.tensordot(tc, disp - disp.mean(axis=0), axes=1) / np.sum(tc**2)
-    resid = disp - disp.mean(axis=0) - slope[None] * tc[:, None, None]
-    std = np.sqrt(np.sum(resid**2, axis=0) / max(len(t) - 2, 1) / np.sum(tc**2))
-    return slope.astype(np.float32), std.astype(np.float32)
+    mean = disp.mean(axis=0)
+    slope = np.tensordot(tc, disp - mean, axes=1) / np.sum(tc**2)
+    e2 = np.sum((disp - mean - slope[None] * tc[:, None, None]) ** 2, axis=0)
+    var = e2 / max(len(t) - 2, 1)
+    fit = {
+        'velocity': slope,
+        'velocityStd': np.sqrt(var / np.sum(tc**2)),
+        'intercept': mean - slope * t.mean(),
+        'interceptStd': np.sqrt(var * (1 / len(t) + t.mean() ** 2 / np.sum(tc**2))),
+        'residue': np.sqrt(e2),
+    }
+    return {k: v.astype(np.float32) for k, v in fit.items()}
 
 
 def orbit_direction(prod: SrgProduct) -> str:
@@ -216,9 +227,20 @@ def orbit_direction(prod: SrgProduct) -> str:
 def mintpy_metadata(prod: SrgProduct, orbit: str) -> dict:
     """Root attributes shared by all MintPy files; only values known from the product."""
     r = prod.rsc
+    north, west = r['Y_FIRST'], r['X_FIRST']
+    south, east = north + r['FILE_LENGTH'] * r['Y_STEP'], west + r['WIDTH'] * r['X_STEP']
+    # scene corners in the order of MintPy prep_hyp3
+    lats, lons = (
+        ([south, south, north, north], [west, east, west, east])
+        if orbit == 'ASCENDING'
+        else ([north, north, south, south], [east, west, east, west])
+    )
     return {
         'WIDTH': r['WIDTH'],
         'LENGTH': r['FILE_LENGTH'],
+        'FILE_LENGTH': r['FILE_LENGTH'],
+        **{f'LAT_REF{i + 1}': v for i, v in enumerate(lats)},
+        **{f'LON_REF{i + 1}': v for i, v in enumerate(lons)},
         'X_FIRST': r['X_FIRST'],
         'X_STEP': r['X_STEP'],
         'X_UNIT': 'degrees',
@@ -232,9 +254,12 @@ def mintpy_metadata(prod: SrgProduct, orbit: str) -> dict:
         'WAVELENGTH': prod.wavelength,
         'ANTENNA_SIDE': -1,
         'ORBIT_DIRECTION': orbit,
+        'beam_mode': 'IW',
+        'unwrap_method': 'snaphu_mcf',
         'START_DATE': f'{prod.dates[0]:%Y%m%d}',
         'END_DATE': f'{prod.dates[-1]:%Y%m%d}',
         'SRG_N_REF_LOCS': len(prod.ref_rc),
+        'PROJECT_NAME': prod.product_dir.name,
         'SRG_PRODUCT': prod.product_dir.name,
     }
 
@@ -261,11 +286,12 @@ def reference_pixel(prod: SrgProduct) -> tuple[int, int, str]:
     return int(row), int(col), f'max {win}x{win} mean coherence, {edge}-px border excluded (ref_locs empty)'
 
 
-def los_geometry(prod: SrgProduct, orbtiming: Path) -> dict[str, np.ndarray]:
+def los_geometry(prod: SrgProduct, orbtiming: Path) -> tuple[dict[str, np.ndarray], dict]:
     """Per-pixel LOS geometry from an .orbtiming state-vector file and the DEM, in MintPy conventions.
 
     LOS points from the ground to the satellite. incidenceAngle is from vertical; azimuthAngle is from north,
-    anti-clockwise positive (S1 ascending ~ +102 deg); slantRangeDistance in m.
+    anti-clockwise positive (S1 ascending ~ +102 deg); slantRangeDistance in m. Also returns the MintPy orbit
+    attributes (HEADING, CENTER_LINE_UTC, EARTH_RADIUS, HEIGHT, STARTING_RANGE).
     """
     d = np.loadtxt(orbtiming, skiprows=4)
     t0 = d[:, 0].mean()
@@ -300,11 +326,24 @@ def los_geometry(prod: SrgProduct, orbtiming: Path) -> dict[str, np.ndarray]:
     north = np.stack([-np.sin(lat) * np.cos(lon), -np.sin(lat) * np.sin(lon), np.cos(lat)], -1)
     up = np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], -1)
     le, ln, lu = (np.einsum('...j,...j', los, b) for b in (east, north, up))
-    return {
+    geometry = {
         'incidenceAngle': np.degrees(np.arccos(lu)).astype(np.float32),
         'azimuthAngle': np.degrees(np.arctan2(-le, ln)).astype(np.float32),
         'slantRangeDistance': rng.astype(np.float32),
     }
+
+    # MintPy orbit attributes at the scene center; HEADING clockwise from north, negative as in MintPy prep_hyp3
+    c = (prod.shape[0] // 2, prod.shape[1] // 2)
+    xc, vc = state(t[c])
+    radius = np.linalg.norm(ground[c])
+    orbit = {
+        'HEADING': float(np.degrees(np.arctan2(vc @ east[c], vc @ north[c])) % 360 - 360),
+        'CENTER_LINE_UTC': float(t0 + t[c]),
+        'EARTH_RADIUS': float(radius),
+        'HEIGHT': float(np.linalg.norm(xc) - radius),
+        'STARTING_RANGE': float(rng.min()),
+    }
+    return geometry, orbit
 
 
 def water_mask_tiles(west: float, south: float, east: float, north: float) -> list[str]:
@@ -332,11 +371,13 @@ def water_mask(rsc: dict) -> np.ndarray | None:
     return ds.ReadAsArray() == 0
 
 
-def write_h5(out_file: Path, datasets: dict, meta: dict) -> Path:
-    """Write datasets + stringified root attributes (MintPy layout)."""
+def write_h5(out_file: Path, datasets: dict, meta: dict, units: dict | None = None) -> Path:
+    """Write datasets + stringified root attributes (MintPy layout); `units` sets per-dataset UNIT."""
     with h5py.File(out_file, 'w') as f:
         for key, val in datasets.items():
             f.create_dataset(key, data=val, chunks=True if np.ndim(val) == 3 else None)
+            if units and key in units:
+                f[key].attrs['UNIT'] = units[key]
         for key, val in meta.items():
             f.attrs[key] = str(val)
     return out_file
@@ -371,14 +412,16 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
     dates = np.array([f'{d:%Y%m%d}' for d in prod.dates], dtype='S8')
     date12 = f'{dates[0].decode()}_{dates[-1].decode()}'
     bperp = np.array([prod.bperp[d] for d in prod.dates], dtype=np.float32)
-    velocity, velocity_std = linear_fit(prod.dates, ts)
+    velocity = linear_fit(prod.dates, ts)
     npts = np.fromfile(prod.product_dir / 'npts', dtype=np.int32).reshape(prod.shape).astype(np.float32)
 
     # incidence/azimuth angle and slant range need the orbit; products without 'orbtiming' get height only
     geometry, geometry_meta = {'height': prod.dem}, {}
     orbtiming = prod.product_dir / 'orbtiming'
     if orbtiming.exists():
-        geometry.update(los_geometry(prod, orbtiming))
+        los, orbit_meta = los_geometry(prod, orbtiming)
+        geometry.update(los)
+        meta.update(orbit_meta)
         geometry_meta['CENTER_INCIDENCE_ANGLE'] = float(np.nanmedian(geometry['incidenceAngle']))
     else:
         log.info('no orbtiming in the product: geometryGeo.h5 has height only')
@@ -396,8 +439,9 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
         ),
         write_h5(
             out_dir / 'velocity.h5',
-            {'velocity': velocity, 'velocityStd': velocity_std},
+            velocity,
             {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year', 'REF_DATE': dates[0].decode(), 'DATE12': date12},
+            {'velocity': 'm/year', 'velocityStd': 'm/year', 'intercept': 'm', 'interceptStd': 'm', 'residue': 'm'},
         ),
         # interferogram stacking (sum phase / sum time, from sbas stackmht), referenced like the time series
         write_h5(
