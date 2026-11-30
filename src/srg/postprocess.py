@@ -688,6 +688,9 @@ def make_browse(h5_dir: Path, out_dir: Path, coh_thresh: float = 0.3, lalo=None)
     height = read_h5(h5_dir / 'geometryGeo.h5', 'height')
     demshade = hillshade(height)
     coh_mask = coherence > coh_thresh
+    with h5py.File(h5_dir / 'geometryGeo.h5') as f:
+        if 'waterMask' in f:
+            coh_mask &= f['waterMask'][:]  # land only, so the peak pixel and color limits ignore the sea
     masked = {
         'stack_velocity': np.where(coh_mask, stack_velocity, np.nan),
         'velocity': np.where(coh_mask, velocity, np.nan),
