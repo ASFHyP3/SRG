@@ -14,6 +14,12 @@ DATES = [datetime(2025, 1, 1) + timedelta(days=12 * i) for i in range(6)]
 VELOCITY = 0.05  # m/yr
 
 
+@pytest.fixture(autouse=True)
+def no_water_mask(monkeypatch):
+    """Keep the tests offline: no ASF water-mask tiles."""
+    monkeypatch.setattr(postprocess, 'water_mask', lambda rsc: None)
+
+
 def write_product(path, acq_time='T002200', x_first=-92.137, ref_locs=''):
     """Synthetic SRG SBAS product: linear LOS displacement at VELOCITY everywhere."""
     path.mkdir()
@@ -56,10 +62,11 @@ def test_load_product_and_fit(tmp_path):
     assert np.all(prod.displacement[0] == 0)
     np.testing.assert_allclose(prod.coherence, 0.7, rtol=1e-6)
 
-    velocity, velocity_std = postprocess.linear_fit(prod.dates, prod.displacement)
-    np.testing.assert_allclose(velocity, VELOCITY, rtol=1e-4)
+    fit = postprocess.linear_fit(prod.dates, prod.displacement)
+    np.testing.assert_allclose(fit['velocity'], VELOCITY, rtol=1e-4)
     np.testing.assert_allclose(prod.stack_velocity, VELOCITY * (1 + np.arange(NR) / NR) * np.ones((NAZ, 1)), rtol=1e-5)
-    assert np.all(velocity_std < 1e-5)
+    assert np.all(fit['velocityStd'] < 1e-5) and np.all(fit['residue'] < 1e-5)
+    np.testing.assert_allclose(fit['intercept'], 0, atol=1e-6)
 
 
 def test_load_product_epoch_mismatch(tmp_path):
@@ -94,7 +101,11 @@ def test_orbit_direction(tmp_path):
 
 
 def test_export_hdf5(tmp_path):
-    prod = postprocess.load_product(write_product(tmp_path / 'prod', ref_locs='5 4\n7 6\n9 8\n'))
+    path = write_product(tmp_path / 'prod', ref_locs='5 4\n7 6\n9 8\n')
+    (path / 'elevation.dem.rsc').write_text(
+        f'WIDTH {NR * 6}\nFILE_LENGTH {NAZ * 2}\nX_STEP {0.000277777776 / 6}\nY_STEP {-0.00027777778 / 2}\n'
+    )
+    prod = postprocess.load_product(path)
     files = postprocess.export_hdf5(prod, tmp_path / 'hdf5', 'ASCENDING')
     assert [f.name for f in files] == [
         'timeseries.h5',
@@ -117,9 +128,13 @@ def test_export_hdf5(tmp_path):
         assert attrs['FILE_TYPE'] == 'timeseries' and attrs['UNIT'] == 'm' and attrs['REF_DATE'] == '20250101'
         # middle ref_locs (7, 6) in 1-based (col, row) -> effective 0-based (row=6, col=6)
         assert (attrs['REF_Y'], attrs['REF_X']) == ('6', '6')
+        assert (attrs['RLOOKS'], attrs['ALOOKS'], attrs['BANDS']) == ('6', '2', str(len(DATES)))
+        assert attrs['DATE12'] == '20250101_20250302' and float(attrs['P_BASELINE_TOP_HDR']) == pytest.approx(10.0)
         assert np.all(f['timeseries'][:, 6, 6] == 0)
     with h5py.File(tmp_path / 'hdf5' / 'velocity.h5') as f:
         assert f.attrs['FILE_TYPE'] == 'velocity' and f.attrs['UNIT'] == 'm/year'
+        assert {'intercept', 'interceptStd', 'residue'} <= set(f) and f['intercept'].attrs['UNIT'] == 'm'
+        assert float(f.attrs['LAT_REF1']) < float(f.attrs['LAT_REF3'])  # ascending: REF1 is the south-west corner
         np.testing.assert_allclose(f['velocity'][:], 0, atol=1e-6)  # uniform motion minus reference pixel
     with h5py.File(tmp_path / 'hdf5' / 'geometryGeo.h5') as f:
         assert f.attrs['FILE_TYPE'] == 'geometry' and f['height'].shape == (NAZ, NR)
@@ -218,14 +233,42 @@ def test_los_geometry(tmp_path):
     lat = r['Y_FIRST'] + (NAZ // 2 + 0.5) * r['Y_STEP']
     lon = r['X_FIRST'] + (NR // 2 + 0.5) * r['X_STEP']
     write_orbtiming(path / 'orbtiming', lat, lon)
-    geom = postprocess.los_geometry(prod, path / 'orbtiming')
+    geom, orbit = postprocess.los_geometry(prod, path / 'orbtiming')
     assert geom['incidenceAngle'][NAZ // 2, NR // 2] == pytest.approx(35.0, abs=1e-3)
     assert geom['azimuthAngle'][NAZ // 2, NR // 2] == pytest.approx(102.0, abs=1e-3)
     assert geom['slantRangeDistance'][NAZ // 2, NR // 2] == pytest.approx(800e3, abs=1.0)
     # right-looking, ascending: incidence grows to the east (far range)
     assert geom['incidenceAngle'][NAZ // 2, -1] > geom['incidenceAngle'][NAZ // 2, 0]
+    assert orbit['HEADING'] == pytest.approx(-12.0, abs=1e-3)  # MintPy azimuthAngle = 90 - HEADING
+    assert orbit['CENTER_LINE_UTC'] == pytest.approx(1000.0, abs=1e-3)
+    assert orbit['STARTING_RANGE'] < 800e3
 
     postprocess.export_hdf5(prod, tmp_path / 'hdf5', 'ASCENDING')
     with h5py.File(tmp_path / 'hdf5' / 'geometryGeo.h5') as f:
         assert {'height', 'incidenceAngle', 'azimuthAngle', 'slantRangeDistance'} <= set(f.keys())
         assert float(f.attrs['CENTER_INCIDENCE_ANGLE']) == pytest.approx(35.0, abs=0.1)
+        assert float(f.attrs['HEADING']) == pytest.approx(-12.0, abs=1e-3)
+    with h5py.File(tmp_path / 'hdf5' / 'velocity.h5') as f:
+        assert float(f.attrs['CENTER_INCIDENCE_ANGLE']) == pytest.approx(35.0, abs=0.1)
+
+
+def test_water_mask_tiles():
+    base = postprocess.WATER_MASK_TILES
+    assert postprocess.water_mask_tiles(-155.39, 19.23, -155.03, 19.45) == [f'{base}/n15w160.tif']  # Kilauea
+    assert postprocess.water_mask_tiles(-91.67, -0.51, -91.38, -0.26) == [f'{base}/s05w095.tif']  # Fernandina
+    assert postprocess.water_mask_tiles(14.9, 19.9, 15.1, 20.1) == [
+        f'{base}/n15e010.tif',
+        f'{base}/n15e015.tif',
+        f'{base}/n20e010.tif',
+        f'{base}/n20e015.tif',
+    ]
+
+
+def test_export_hdf5_water_mask(tmp_path, monkeypatch):
+    land = np.ones((NAZ, NR), bool)
+    land[:, :3] = False
+    monkeypatch.setattr(postprocess, 'water_mask', lambda rsc: land)
+    prod = postprocess.load_product(write_product(tmp_path / 'prod'))
+    postprocess.export_hdf5(prod, tmp_path / 'hdf5', 'ASCENDING')
+    with h5py.File(tmp_path / 'hdf5' / 'geometryGeo.h5') as f:
+        np.testing.assert_array_equal(f['waterMask'][:], land)
