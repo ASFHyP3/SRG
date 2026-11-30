@@ -327,6 +327,8 @@ def package_time_series(
     intermediate = [f.name for f in intermediate_paths]
     to_keep += intermediate
     [shutil.copy(ps_sbas_dir / f, product_path / f) for f in to_keep]
+    # GSLC grid, so postprocess can record the looks
+    shutil.copy(work_dir / 'elevation.dem.rsc', product_path / 'elevation.dem.rsc')
 
     # hdf5/ and browse/ inside the product; a failure here must not lose the product
     try:

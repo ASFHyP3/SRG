@@ -235,10 +235,21 @@ def mintpy_metadata(prod: SrgProduct, orbit: str) -> dict:
         if orbit == 'ASCENDING'
         else ([north, north, south, south], [east, west, east, west])
     )
+    # looks from the GSLC grid (elevation.dem.rsc) to the multilooked dem.rsc grid; MintPy scales
+    # RLOOKS with x and ALOOKS with y, also for geocoded data
+    gslc_rsc = prod.product_dir / 'elevation.dem.rsc'
+    looks = {}
+    if gslc_rsc.exists():
+        g = load_rsc(gslc_rsc)
+        looks = {'RLOOKS': round(r['X_STEP'] / g['X_STEP']), 'ALOOKS': round(r['Y_STEP'] / g['Y_STEP'])}
+    d1, d2 = prod.dates[0], prod.dates[-1]
     return {
         'WIDTH': r['WIDTH'],
         'LENGTH': r['FILE_LENGTH'],
         'FILE_LENGTH': r['FILE_LENGTH'],
+        'BANDS': 1,
+        'INTERLEAVE': 'BSQ',
+        **looks,
         **{f'LAT_REF{i + 1}': v for i, v in enumerate(lats)},
         **{f'LON_REF{i + 1}': v for i, v in enumerate(lons)},
         'X_FIRST': r['X_FIRST'],
@@ -256,8 +267,12 @@ def mintpy_metadata(prod: SrgProduct, orbit: str) -> dict:
         'ORBIT_DIRECTION': orbit,
         'beam_mode': 'IW',
         'unwrap_method': 'snaphu_mcf',
-        'START_DATE': f'{prod.dates[0]:%Y%m%d}',
-        'END_DATE': f'{prod.dates[-1]:%Y%m%d}',
+        'START_DATE': f'{d1:%Y%m%d}',
+        'END_DATE': f'{d2:%Y%m%d}',
+        'DATE12': f'{d1:%Y%m%d}_{d2:%Y%m%d}',
+        # Bperp between the first and last epoch, from the pair Bperp propagated through the network
+        'P_BASELINE_TOP_HDR': prod.bperp[d2] - prod.bperp[d1],
+        'P_BASELINE_BOTTOM_HDR': prod.bperp[d2] - prod.bperp[d1],
         'SRG_N_REF_LOCS': len(prod.ref_rc),
         'PROJECT_NAME': prod.product_dir.name,
         'SRG_PRODUCT': prod.product_dir.name,
@@ -410,7 +425,6 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
     )
     ts = prod.displacement - prod.displacement[:, row : row + 1, col : col + 1]
     dates = np.array([f'{d:%Y%m%d}' for d in prod.dates], dtype='S8')
-    date12 = f'{dates[0].decode()}_{dates[-1].decode()}'
     bperp = np.array([prod.bperp[d] for d in prod.dates], dtype=np.float32)
     velocity = linear_fit(prod.dates, ts)
     npts = np.fromfile(prod.product_dir / 'npts', dtype=np.int32).reshape(prod.shape).astype(np.float32)
@@ -435,22 +449,24 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
         write_h5(
             out_dir / 'timeseries.h5',
             {'timeseries': ts, 'date': dates, 'bperp': bperp},
-            {**meta, 'FILE_TYPE': 'timeseries', 'UNIT': 'm', 'REF_DATE': dates[0].decode()},
+            {**meta, 'FILE_TYPE': 'timeseries', 'UNIT': 'm', 'REF_DATE': dates[0].decode(), 'BANDS': len(dates)},
         ),
         write_h5(
             out_dir / 'velocity.h5',
             velocity,
-            {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year', 'REF_DATE': dates[0].decode(), 'DATE12': date12},
+            {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year', 'REF_DATE': dates[0].decode()},
             {'velocity': 'm/year', 'velocityStd': 'm/year', 'intercept': 'm', 'interceptStd': 'm', 'residue': 'm'},
         ),
         # interferogram stacking (sum phase / sum time, from sbas stackmht), referenced like the time series
         write_h5(
             out_dir / 'avgPhaseVelocity.h5',
             {'velocity': prod.stack_velocity - prod.stack_velocity[row, col]},
-            {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year', 'DATE12': date12},
+            {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year'},
         ),
         write_h5(
-            out_dir / 'avgSpatialCoh.h5', {'coherence': prod.coherence}, {**meta, 'FILE_TYPE': 'coherence', 'UNIT': '1'}
+            out_dir / 'avgSpatialCoh.h5',
+            {'coherence': prod.coherence},
+            {**meta, 'FILE_TYPE': 'coherence', 'UNIT': '1', 'NO_DATA_VALUE': 0},  # 0 outside the GSLC footprint
         ),
         # mean SAR amplitude (sbas stackmht band 1); not a standard MintPy file, used for browse shading
         write_h5(
