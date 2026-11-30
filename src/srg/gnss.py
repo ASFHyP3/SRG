@@ -54,6 +54,15 @@ def read_tenv3(text: str) -> tuple[np.ndarray, np.ndarray]:
     return dates, enu
 
 
+def on_dates(g_dates: np.ndarray, values: np.ndarray, dates: np.ndarray, half_window: int = 6) -> np.ndarray:
+    """Mean of the GNSS values within +/- half_window days of each date; NaN where there are none."""
+    days, target = g_dates.astype(int), dates.astype(int)
+    lo, hi = np.searchsorted(days, target - half_window), np.searchsorted(days, target + half_window, side='right')
+    csum = np.concatenate([[0.0], np.cumsum(values)])
+    with np.errstate(invalid='ignore'):
+        return np.where(hi > lo, (csum[hi] - csum[lo]) / (hi - lo), np.nan)
+
+
 def compare(h5_dir: Path, out_dir: Path, ref_site: str | None = None, coh_thresh: float = 0.3) -> list[Path]:
     """Plot InSAR vs GNSS LOS time series relative to ref_site; [] if no geometry, network or sites.
 
@@ -110,20 +119,25 @@ def compare(h5_dir: Path, out_dir: Path, ref_site: str | None = None, coh_thresh
         ref_lat, ref_lon = float(meta['REF_LAT']), float(meta['REF_LON'])
         ref_site = min(gnss, key=lambda k: math.hypot(gnss[k][0] - ref_lat, gnss[k][1] - ref_lon))
     _, _, ref_dates, ref_los, ref_sar = gnss[ref_site]
+    ref_on_sar = on_dates(ref_dates, ref_los, dates)
 
+    # GNSS is averaged within +/- 6 days of each SAR date, so sites (and a reference) with gaps or
+    # campaign-style records are kept as long as 3 SAR dates have GNSS from both
     results = []  # reference site first: flat by construction
     for name, (lat, lon, g_dates, g_los, sar) in sorted(gnss.items(), key=lambda kv: (kv[0] != ref_site, kv[0])):
-        common, i1, i2 = np.intersect1d(g_dates, ref_dates, return_indices=True)
-        g_rel, sar_rel = g_los[i1] - ref_los[i2], sar - ref_sar
-        _, js, jg = np.intersect1d(dates, common, return_indices=True)
-        if len(js) < 3:
+        sar_rel = sar - ref_sar
+        diff = on_dates(g_dates, g_los, dates) - ref_on_sar - sar_rel
+        # daily GNSS for the plot, minus the reference site interpolated to the same days
+        inside = (g_dates >= ref_dates[0]) & (g_dates <= ref_dates[-1])
+        if np.isfinite(diff).sum() < 3 or not inside.any():
             continue
-        diff = g_rel[jg] - sar_rel[js]
         offset = np.nanmean(diff)
         rms = float(np.sqrt(np.nanmean((diff - offset) ** 2)))
-        years = (common - common[0]).astype(float) / 365.25
+        days = g_dates[inside]
+        g_rel = g_los[inside] - np.interp(days.astype(float), ref_dates.astype(float), ref_los)
+        years = (days - days[0]).astype(float) / 365.25
         velocity = float(np.polyfit(years, g_rel, 1)[0]) if years[-1] > 0.5 else np.nan
-        results.append((name, lat, lon, rms, common, g_rel - offset, sar_rel, velocity))
+        results.append((name, lat, lon, rms, days, g_rel - offset, sar_rel, velocity))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     ncol = math.ceil(math.sqrt(len(results) * 16 / 9))
