@@ -430,13 +430,14 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
     npts = np.fromfile(prod.product_dir / 'npts', dtype=np.int32).reshape(prod.shape).astype(np.float32)
 
     # incidence/azimuth angle and slant range need the orbit; products without 'orbtiming' get height only
-    geometry, geometry_meta = {'height': prod.dem}, {}
+    geometry = {'height': prod.dem}
     orbtiming = prod.product_dir / 'orbtiming'
     if orbtiming.exists():
         los, orbit_meta = los_geometry(prod, orbtiming)
         geometry.update(los)
         meta.update(orbit_meta)
-        geometry_meta['CENTER_INCIDENCE_ANGLE'] = float(np.nanmedian(geometry['incidenceAngle']))
+        # MintPy reads it from any geocoded file in place of RANGE_PIXEL_SIZE-based geometry
+        meta['CENTER_INCIDENCE_ANGLE'] = float(np.nanmedian(geometry['incidenceAngle']))
     else:
         log.info('no orbtiming in the product: geometryGeo.h5 has height only')
     land = water_mask(prod.rsc)
@@ -472,7 +473,7 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
         write_h5(
             out_dir / 'avgAmplitude.h5', {'amplitude': prod.amplitude}, {**meta, 'FILE_TYPE': 'amplitude', 'UNIT': '1'}
         ),
-        write_h5(out_dir / 'geometryGeo.h5', geometry, {**meta, **geometry_meta, 'FILE_TYPE': 'geometry', 'UNIT': 'm'}),
+        write_h5(out_dir / 'geometryGeo.h5', geometry, {**meta, 'FILE_TYPE': 'geometry', 'UNIT': 'm'}),
         # number of interferograms with data at each pixel (sbas npts)
         write_h5(out_dir / 'numInvIfgram.h5', {'mask': npts}, {**meta, 'FILE_TYPE': 'mask', 'UNIT': '1'}),
     ]
