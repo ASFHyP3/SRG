@@ -272,3 +272,5 @@ def test_export_hdf5_water_mask(tmp_path, monkeypatch):
     postprocess.export_hdf5(prod, tmp_path / 'hdf5', 'ASCENDING')
     with h5py.File(tmp_path / 'hdf5' / 'geometryGeo.h5') as f:
         np.testing.assert_array_equal(f['waterMask'][:], land)
+    files = postprocess.make_browse(tmp_path / 'hdf5', tmp_path / 'browse')  # browse masks the water
+    assert tmp_path / 'browse' / 'dispTimeseries.png' in files
