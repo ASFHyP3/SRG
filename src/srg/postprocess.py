@@ -41,6 +41,9 @@ gdal.UseExceptions()
 # Sentinel-1 C-band, c / 5.405 GHz; same value as proc_home sentinel/burstparams.f90
 WAVELENGTH_S1 = 0.05546576
 
+# ASF global water mask (OpenStreetMap + ESA WorldCover, as in hyp3-isce2): 5x5 deg tiles, 1 = water
+WATER_MASK_TILES = '/vsicurl/https://asf-dem-west.s3.amazonaws.com/WATER_MASK/TILES'
+
 
 # ================================================================ 1. SRG binaries -> MintPy HDF5
 @dataclass
@@ -304,6 +307,31 @@ def los_geometry(prod: SrgProduct, orbtiming: Path) -> dict[str, np.ndarray]:
     }
 
 
+def water_mask_tiles(west: float, south: float, east: float, north: float) -> list[str]:
+    """ASF water-mask tiles covering a lon/lat box; tiles are named by their south-west corner."""
+    lats = range(int(np.floor(south / 5)) * 5, int(np.ceil(north / 5)) * 5, 5)
+    lons = range(int(np.floor(west / 5)) * 5, int(np.ceil(east / 5)) * 5, 5)
+    return [
+        f'{WATER_MASK_TILES}/{"n" if la >= 0 else "s"}{abs(la):02d}{"e" if lo >= 0 else "w"}{abs(lo):03d}.tif'
+        for la in lats
+        for lo in lons
+    ]
+
+
+def water_mask(rsc: dict) -> np.ndarray | None:
+    """Land mask on the dem.rsc grid (True = land) from the ASF water-mask tiles; None if they cannot be read."""
+    nr, naz = rsc['WIDTH'], rsc['FILE_LENGTH']
+    west, north = rsc['X_FIRST'], rsc['Y_FIRST']
+    east, south = west + nr * rsc['X_STEP'], north + naz * rsc['Y_STEP']
+    tiles = water_mask_tiles(west, south, east, north)
+    try:
+        ds = gdal.Warp('', tiles, format='MEM', outputBounds=(west, south, east, north), width=nr, height=naz)
+    except RuntimeError as e:
+        log.warning(f'no water mask ({e}); geometryGeo.h5 has no waterMask')
+        return None
+    return ds.ReadAsArray() == 0
+
+
 def write_h5(out_file: Path, datasets: dict, meta: dict) -> Path:
     """Write datasets + stringified root attributes (MintPy layout)."""
     with h5py.File(out_file, 'w') as f:
@@ -354,6 +382,9 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
         geometry_meta['CENTER_INCIDENCE_ANGLE'] = float(np.nanmedian(geometry['incidenceAngle']))
     else:
         log.info('no orbtiming in the product: geometryGeo.h5 has height only')
+    land = water_mask(prod.rsc)
+    if land is not None:
+        geometry['waterMask'] = land
     if prod.n_components > 1:
         log.warning(f'pair network has {prod.n_components} disconnected components')
 
