@@ -24,3 +24,9 @@ def test_read_tenv3():
     dates, enu = gnss.read_tenv3(TENV3)
     assert dates.tolist() == [np.datetime64('2023-01-12'), np.datetime64('2023-01-13')]
     np.testing.assert_allclose(enu[1], [-1.101, 0.601, 0.102])
+
+
+def test_on_dates():
+    g_dates = np.array(['2023-01-01', '2023-01-02', '2023-01-20'], dtype='datetime64[D]')
+    dates = np.array(['2023-01-05', '2023-01-12', '2023-01-25'], dtype='datetime64[D]')
+    np.testing.assert_allclose(gnss.on_dates(g_dates, np.array([1.0, 3.0, 5.0]), dates), [2.0, np.nan, 5.0])
