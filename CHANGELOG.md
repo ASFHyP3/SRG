@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://www.python.org/dev/peps/pep-0440/)
 and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.6.0]
+## [0.5.0]
 ### Added
 - `src/srg/postprocess.py` (`python postprocess.py PRODUCT_DIR`), run by `time_series` before zipping:
   1. `hdf5/` (MintPy-style) from the SRG binaries: `timeseries.h5`, `velocity.h5`, `avgPhaseVelocity.h5`, `avgSpatialCoh.h5`,
@@ -19,6 +19,10 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     is still uploaded.
 - `h5py` dependency.
 - Added optional `start-date` and `end-date` filters to the `time_series` workflow.
+- Added comparison with GNSS stations for `time_series` workflow.
+- `hyp3-srg` [v0.10.3](https://github.com/ASFHyP3/hyp3-srg/blob/develop/CHANGELOG.md#0103) has been merged into SRG. `srg` now provides these additional entrypoints:
+  * `back_projection` provides GSLC back-projection processing
+  * `time_series` process Sentinel-1 GSLC time series.
 - `hdf5/`: `waterMask` in `geometryGeo.h5` (ASF water-mask tiles); `intercept`, `interceptStd`, `residue` in
   `velocity.h5`; MintPy/HyP3 metadata (HEADING, CENTER_LINE_UTC, EARTH_RADIUS, HEIGHT, STARTING_RANGE,
   CENTER_INCIDENCE_ANGLE, LAT/LON_REF1-4, RLOOKS/ALOOKS, DATE12, P_BASELINE_TOP/BOTTOM_HDR, ...) in every file.
@@ -29,12 +33,6 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The linear-fit velocity includes the first (zero-displacement) epoch, as MintPy `timeseries2velocity.py` does.
 - The SBAS `velocity` binary (per-interval rates, averaged without time weights) is no longer used; the stacking
   velocity comes from `stackmht`.
-
-## [0.5.0]
-### Added
-- `hyp3-srg` [v0.10.3](https://github.com/ASFHyP3/hyp3-srg/blob/develop/CHANGELOG.md#0103) has been merged into SRG. `srg` now provides these additional entrypoints:
-  * `back_projection` provides GSLC back-projection processing
-  * `time_series` process Sentinel-1 GSLC time series.
 
 ### Fixed
 - Updated snaphu from 2.0b0.0.0 to 2.0.7. 
