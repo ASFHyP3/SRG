@@ -1,14 +1,33 @@
-"""MintPy-style HDF5, then browse images (PNG + KMZ), from an SRG SBAS product directory.
+"""MintPy-style HDF5 files and browse images (PNG + KMZ) from an SRG SBAS or PS time-series product.
 
-1. export_hdf5: reads the SRG binaries in the product (dem.rsc, parameters, dem, sbas_list, geolist, stackmht,
-   ref_locs, *.cc, displacement, npts, orbtiming) and writes <out>/hdf5/*.h5
-2. make_browse: reads only <out>/hdf5/ and writes <out>/browse/*.png, *.kmz
-3. export_interferograms: per pair <d1>_<d2>_amp.tif and <d1>_<d2>_wrapped_phase.kmz into <out>/browse/,
-   as the hyp3-isce2 _amp.tif / _wrapped_phase.kmz (skipped when the product has no *.amp / *.int)
+The HyP3 time_series job runs this before zipping (with --gnss), so every product already has hdf5/ and
+browse/. It also runs on any downloaded, unzipped product, e.g. to change the threshold or add a pixel:
 
-Runs at the end of the HyP3 job and on any downloaded, unzipped product:
+    python postprocess.py sbas --out-dir .                        # ./hdf5/ and ./browse/
+    python postprocess.py sbas --out-dir . --lalo 53.43 -168.13   # also plot the time series at the volcano
+    python postprocess.py sbas --out-dir . --gnss --ref-site OKCE # also compare with NGL GNSS
 
-    python postprocess.py sbas --out-dir .          # writes ./hdf5/ and ./browse/
+Input, in the product directory: dem, dem.rsc, parameters, sbas_list, geolist, stackmht, displacement, npts,
+ref_locs, *.cc. Optional: orbtiming (incidence/azimuth angles, slant range and the orbit attributes),
+elevation.dem.rsc (RLOOKS/ALOOKS), *.amp and *.int (per-pair files). waterMask and --gnss need internet.
+
+hdf5/ (MintPy layout and attributes; LOS displacement in m, positive toward the satellite):
+    timeseries.h5         timeseries (date, row, col), date, bperp
+    velocity.h5           velocity, velocityStd, intercept, interceptStd, residue (linear fit of the time series)
+    avgPhaseVelocity.h5   velocity from interferogram stacking (sbas stackmht)
+    avgSpatialCoh.h5      mean coherence of all pairs
+    avgAmplitude.h5       mean SAR amplitude
+    geometryGeo.h5        height, incidenceAngle, azimuthAngle, slantRangeDistance, waterMask (True = land)
+    numInvIfgram.h5       number of pairs with data at each pixel
+    coherenceSpatialAvg.txt  pair list with mean coherence and baselines
+The reference is the one sbas used (median of ref_locs); REF_Y/REF_X is the ref_locs point closest to 0.
+Without ref_locs (sbas did no referencing) the data are referenced to the most coherent pixel.
+
+browse/ (made from hdf5/ only; deformation maps masked where coherence < --coh-thresh and over water):
+    elevation, avgCoherence, avgAmplitude, avgPhaseVelocity, velocity, velocityStd, dispCumulative (.png + .kmz)
+    network.png, dispTimeseries.png (peak |velocity| land pixel, plus each --lalo pixel)
+    <d1>_<d2>_amp.tif, <d1>_<d2>_wrapped_phase.kmz per pair, as the hyp3-isce2 products
+    gnss_compare.png, gnss_velocity.png, gnss_rms.txt with --gnss
 """
 
 import argparse
@@ -40,6 +59,9 @@ gdal.UseExceptions()
 
 # Sentinel-1 C-band, c / 5.405 GHz; same value as proc_home sentinel/burstparams.f90
 WAVELENGTH_S1 = 0.05546576
+
+# ASF global water mask (OpenStreetMap + ESA WorldCover, as in hyp3-isce2): 5x5 deg tiles, 1 = water
+WATER_MASK_TILES = '/vsicurl/https://asf-dem-west.s3.amazonaws.com/WATER_MASK/TILES'
 
 
 # ================================================================ 1. SRG binaries -> MintPy HDF5
@@ -187,15 +209,26 @@ def load_product(product_dir: Path, wavelength: float = WAVELENGTH_S1) -> SrgPro
     )
 
 
-def linear_fit(dates: list, displacement: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per-pixel OLS line to a displacement time series: velocity and its standard error (m/yr)."""
+def linear_fit(dates: list, displacement: np.ndarray) -> dict[str, np.ndarray]:
+    """Per-pixel OLS line to a displacement time series, as the MintPy velocity.h5 datasets.
+
+    velocity, velocityStd in m/yr; intercept, interceptStd in m at the first date; residue = sqrt(sum resid^2) in m.
+    """
     t = np.array([(d - dates[0]).days for d in dates], dtype=np.float64) / 365.25
     tc = t - t.mean()
     disp = displacement.astype(np.float64)
-    slope = np.tensordot(tc, disp - disp.mean(axis=0), axes=1) / np.sum(tc**2)
-    resid = disp - disp.mean(axis=0) - slope[None] * tc[:, None, None]
-    std = np.sqrt(np.sum(resid**2, axis=0) / max(len(t) - 2, 1) / np.sum(tc**2))
-    return slope.astype(np.float32), std.astype(np.float32)
+    mean = disp.mean(axis=0)
+    slope = np.tensordot(tc, disp - mean, axes=1) / np.sum(tc**2)
+    e2 = np.sum((disp - mean - slope[None] * tc[:, None, None]) ** 2, axis=0)
+    var = e2 / max(len(t) - 2, 1)
+    fit = {
+        'velocity': slope,
+        'velocityStd': np.sqrt(var / np.sum(tc**2)),
+        'intercept': mean - slope * t.mean(),
+        'interceptStd': np.sqrt(var * (1 / len(t) + t.mean() ** 2 / np.sum(tc**2))),
+        'residue': np.sqrt(e2),
+    }
+    return {k: v.astype(np.float32) for k, v in fit.items()}
 
 
 def orbit_direction(prod: SrgProduct) -> str:
@@ -213,9 +246,31 @@ def orbit_direction(prod: SrgProduct) -> str:
 def mintpy_metadata(prod: SrgProduct, orbit: str) -> dict:
     """Root attributes shared by all MintPy files; only values known from the product."""
     r = prod.rsc
+    north, west = r['Y_FIRST'], r['X_FIRST']
+    south, east = north + r['FILE_LENGTH'] * r['Y_STEP'], west + r['WIDTH'] * r['X_STEP']
+    # scene corners in the order of MintPy prep_hyp3
+    lats, lons = (
+        ([south, south, north, north], [west, east, west, east])
+        if orbit == 'ASCENDING'
+        else ([north, north, south, south], [east, west, east, west])
+    )
+    # looks from the GSLC grid (elevation.dem.rsc) to the multilooked dem.rsc grid; MintPy scales
+    # RLOOKS with x and ALOOKS with y, also for geocoded data
+    gslc_rsc = prod.product_dir / 'elevation.dem.rsc'
+    looks = {}
+    if gslc_rsc.exists():
+        g = load_rsc(gslc_rsc)
+        looks = {'RLOOKS': round(r['X_STEP'] / g['X_STEP']), 'ALOOKS': round(r['Y_STEP'] / g['Y_STEP'])}
+    d1, d2 = prod.dates[0], prod.dates[-1]
     return {
         'WIDTH': r['WIDTH'],
         'LENGTH': r['FILE_LENGTH'],
+        'FILE_LENGTH': r['FILE_LENGTH'],
+        'BANDS': 1,
+        'INTERLEAVE': 'BSQ',
+        **looks,
+        **{f'LAT_REF{i + 1}': v for i, v in enumerate(lats)},
+        **{f'LON_REF{i + 1}': v for i, v in enumerate(lons)},
         'X_FIRST': r['X_FIRST'],
         'X_STEP': r['X_STEP'],
         'X_UNIT': 'degrees',
@@ -229,9 +284,16 @@ def mintpy_metadata(prod: SrgProduct, orbit: str) -> dict:
         'WAVELENGTH': prod.wavelength,
         'ANTENNA_SIDE': -1,
         'ORBIT_DIRECTION': orbit,
-        'START_DATE': f'{prod.dates[0]:%Y%m%d}',
-        'END_DATE': f'{prod.dates[-1]:%Y%m%d}',
+        'beam_mode': 'IW',
+        'unwrap_method': 'snaphu_mcf',
+        'START_DATE': f'{d1:%Y%m%d}',
+        'END_DATE': f'{d2:%Y%m%d}',
+        'DATE12': f'{d1:%Y%m%d}_{d2:%Y%m%d}',
+        # Bperp between the first and last epoch, from the pair Bperp propagated through the network
+        'P_BASELINE_TOP_HDR': prod.bperp[d2] - prod.bperp[d1],
+        'P_BASELINE_BOTTOM_HDR': prod.bperp[d2] - prod.bperp[d1],
         'SRG_N_REF_LOCS': len(prod.ref_rc),
+        'PROJECT_NAME': prod.product_dir.name,
         'SRG_PRODUCT': prod.product_dir.name,
     }
 
@@ -258,11 +320,12 @@ def reference_pixel(prod: SrgProduct) -> tuple[int, int, str, bool]:
     return int(row), int(col), f'max {win}x{win} mean coherence, {edge}-px border excluded (ref_locs empty)', True
 
 
-def los_geometry(prod: SrgProduct, orbtiming: Path) -> dict[str, np.ndarray]:
+def los_geometry(prod: SrgProduct, orbtiming: Path) -> tuple[dict[str, np.ndarray], dict]:
     """Per-pixel LOS geometry from an .orbtiming state-vector file and the DEM, in MintPy conventions.
 
     LOS points from the ground to the satellite. incidenceAngle is from vertical; azimuthAngle is from north,
-    anti-clockwise positive (S1 ascending ~ +102 deg); slantRangeDistance in m.
+    anti-clockwise positive (S1 ascending ~ +102 deg); slantRangeDistance in m. Also returns the MintPy orbit
+    attributes (HEADING, CENTER_LINE_UTC, EARTH_RADIUS, HEIGHT, STARTING_RANGE).
     """
     d = np.loadtxt(orbtiming, skiprows=4)
     t0 = d[:, 0].mean()
@@ -297,18 +360,58 @@ def los_geometry(prod: SrgProduct, orbtiming: Path) -> dict[str, np.ndarray]:
     north = np.stack([-np.sin(lat) * np.cos(lon), -np.sin(lat) * np.sin(lon), np.cos(lat)], -1)
     up = np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], -1)
     le, ln, lu = (np.einsum('...j,...j', los, b) for b in (east, north, up))
-    return {
+    geometry = {
         'incidenceAngle': np.degrees(np.arccos(lu)).astype(np.float32),
         'azimuthAngle': np.degrees(np.arctan2(-le, ln)).astype(np.float32),
         'slantRangeDistance': rng.astype(np.float32),
     }
 
+    # MintPy orbit attributes at the scene center; HEADING clockwise from north, negative as in MintPy prep_hyp3
+    c = (prod.shape[0] // 2, prod.shape[1] // 2)
+    xc, vc = state(t[c])
+    radius = np.linalg.norm(ground[c])
+    orbit = {
+        'HEADING': float(np.degrees(np.arctan2(vc @ east[c], vc @ north[c])) % 360 - 360),
+        'CENTER_LINE_UTC': float(t0 + t[c]),
+        'EARTH_RADIUS': float(radius),
+        'HEIGHT': float(np.linalg.norm(xc) - radius),
+        'STARTING_RANGE': float(rng.min()),
+    }
+    return geometry, orbit
 
-def write_h5(out_file: Path, datasets: dict, meta: dict) -> Path:
-    """Write datasets + stringified root attributes (MintPy layout)."""
+
+def water_mask_tiles(west: float, south: float, east: float, north: float) -> list[str]:
+    """ASF water-mask tiles covering a lon/lat box; tiles are named by their south-west corner."""
+    lats = range(int(np.floor(south / 5)) * 5, int(np.ceil(north / 5)) * 5, 5)
+    lons = range(int(np.floor(west / 5)) * 5, int(np.ceil(east / 5)) * 5, 5)
+    return [
+        f'{WATER_MASK_TILES}/{"n" if la >= 0 else "s"}{abs(la):02d}{"e" if lo >= 0 else "w"}{abs(lo):03d}.tif'
+        for la in lats
+        for lo in lons
+    ]
+
+
+def water_mask(rsc: dict) -> np.ndarray | None:
+    """Land mask on the dem.rsc grid (True = land) from the ASF water-mask tiles; None if they cannot be read."""
+    nr, naz = rsc['WIDTH'], rsc['FILE_LENGTH']
+    west, north = rsc['X_FIRST'], rsc['Y_FIRST']
+    east, south = west + nr * rsc['X_STEP'], north + naz * rsc['Y_STEP']
+    tiles = water_mask_tiles(west, south, east, north)
+    try:
+        ds = gdal.Warp('', tiles, format='MEM', outputBounds=(west, south, east, north), width=nr, height=naz)
+    except RuntimeError as e:
+        log.warning(f'no water mask ({e}); geometryGeo.h5 has no waterMask')
+        return None
+    return ds.ReadAsArray() == 0
+
+
+def write_h5(out_file: Path, datasets: dict, meta: dict, units: dict | None = None) -> Path:
+    """Write datasets + stringified root attributes (MintPy layout); `units` sets per-dataset UNIT."""
     with h5py.File(out_file, 'w') as f:
         for key, val in datasets.items():
             f.create_dataset(key, data=val, chunks=True if np.ndim(val) == 3 else None)
+            if units and key in units:
+                f[key].attrs['UNIT'] = units[key]
         for key, val in meta.items():
             f.attrs[key] = str(val)
     return out_file
@@ -341,19 +444,24 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
     )
     ts = prod.displacement - prod.displacement[:, row : row + 1, col : col + 1] if subtract else prod.displacement
     dates = np.array([f'{d:%Y%m%d}' for d in prod.dates], dtype='S8')
-    date12 = f'{dates[0].decode()}_{dates[-1].decode()}'
     bperp = np.array([prod.bperp[d] for d in prod.dates], dtype=np.float32)
-    velocity, velocity_std = linear_fit(prod.dates, ts)
+    velocity = linear_fit(prod.dates, ts)
     npts = np.fromfile(prod.product_dir / 'npts', dtype=np.int32).reshape(prod.shape).astype(np.float32)
 
     # incidence/azimuth angle and slant range need the orbit; products without 'orbtiming' get height only
-    geometry, geometry_meta = {'height': prod.dem}, {}
+    geometry = {'height': prod.dem}
     orbtiming = prod.product_dir / 'orbtiming'
     if orbtiming.exists():
-        geometry.update(los_geometry(prod, orbtiming))
-        geometry_meta['CENTER_INCIDENCE_ANGLE'] = float(np.nanmedian(geometry['incidenceAngle']))
+        los, orbit_meta = los_geometry(prod, orbtiming)
+        geometry.update(los)
+        meta.update(orbit_meta)
+        # MintPy reads it from any geocoded file in place of RANGE_PIXEL_SIZE-based geometry
+        meta['CENTER_INCIDENCE_ANGLE'] = float(np.nanmedian(geometry['incidenceAngle']))
     else:
         log.info('no orbtiming in the product: geometryGeo.h5 has height only')
+    land = water_mask(prod.rsc)
+    if land is not None:
+        geometry['waterMask'] = land
     if prod.n_components > 1:
         log.warning(f'pair network has {prod.n_components} disconnected components')
 
@@ -361,27 +469,30 @@ def export_hdf5(prod: SrgProduct, out_dir: Path, orbit: str) -> list[Path]:
         write_h5(
             out_dir / 'timeseries.h5',
             {'timeseries': ts, 'date': dates, 'bperp': bperp},
-            {**meta, 'FILE_TYPE': 'timeseries', 'UNIT': 'm', 'REF_DATE': dates[0].decode()},
+            {**meta, 'FILE_TYPE': 'timeseries', 'UNIT': 'm', 'REF_DATE': dates[0].decode(), 'BANDS': len(dates)},
         ),
         write_h5(
             out_dir / 'velocity.h5',
-            {'velocity': velocity, 'velocityStd': velocity_std},
-            {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year', 'REF_DATE': dates[0].decode(), 'DATE12': date12},
+            velocity,
+            {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year', 'REF_DATE': dates[0].decode()},
+            {'velocity': 'm/year', 'velocityStd': 'm/year', 'intercept': 'm', 'interceptStd': 'm', 'residue': 'm'},
         ),
         # interferogram stacking (sum phase / sum time, from sbas stackmht), referenced like the time series
         write_h5(
             out_dir / 'avgPhaseVelocity.h5',
             {'velocity': prod.stack_velocity - prod.stack_velocity[row, col] * subtract},
-            {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year', 'DATE12': date12},
+            {**meta, 'FILE_TYPE': 'velocity', 'UNIT': 'm/year'},
         ),
         write_h5(
-            out_dir / 'avgSpatialCoh.h5', {'coherence': prod.coherence}, {**meta, 'FILE_TYPE': 'coherence', 'UNIT': '1'}
+            out_dir / 'avgSpatialCoh.h5',
+            {'coherence': prod.coherence},
+            {**meta, 'FILE_TYPE': 'coherence', 'UNIT': '1', 'NO_DATA_VALUE': 0},  # 0 outside the GSLC footprint
         ),
         # mean SAR amplitude (sbas stackmht band 1); not a standard MintPy file, used for browse shading
         write_h5(
             out_dir / 'avgAmplitude.h5', {'amplitude': prod.amplitude}, {**meta, 'FILE_TYPE': 'amplitude', 'UNIT': '1'}
         ),
-        write_h5(out_dir / 'geometryGeo.h5', geometry, {**meta, **geometry_meta, 'FILE_TYPE': 'geometry', 'UNIT': 'm'}),
+        write_h5(out_dir / 'geometryGeo.h5', geometry, {**meta, 'FILE_TYPE': 'geometry', 'UNIT': 'm'}),
         # number of interferograms with data at each pixel (sbas npts)
         write_h5(out_dir / 'numInvIfgram.h5', {'mask': npts}, {**meta, 'FILE_TYPE': 'mask', 'UNIT': '1'}),
     ]
@@ -400,6 +511,15 @@ def read_h5(path: Path, dataset: str, index=()) -> np.ndarray:
     """Read one dataset (optionally a slice) from a MintPy HDF5 file."""
     with h5py.File(path) as f:
         return f[dataset][index]
+
+
+def display_mask(h5_dir: Path, coh_thresh: float) -> np.ndarray:
+    """Pixels shown in the browse maps: mean coherence > coh_thresh, and land when geometryGeo.h5 has waterMask."""
+    mask = read_h5(h5_dir / 'avgSpatialCoh.h5', 'coherence') > coh_thresh
+    with h5py.File(h5_dir / 'geometryGeo.h5') as f:
+        if 'waterMask' in f:
+            mask &= f['waterMask'][:]
+    return mask
 
 
 def hillshade(dem: np.ndarray, vert_exag: float = 1, azdeg: float = 315, altdeg: float = 45, k: float = 0.75):
@@ -595,7 +715,7 @@ def make_browse(h5_dir: Path, out_dir: Path, coh_thresh: float = 0.3, lalo=None)
     namp = normalize_amp(read_h5(h5_dir / 'avgAmplitude.h5', 'amplitude'))
     height = read_h5(h5_dir / 'geometryGeo.h5', 'height')
     demshade = hillshade(height)
-    coh_mask = coherence > coh_thresh
+    coh_mask = display_mask(h5_dir, coh_thresh)  # also land only, so the peak pixel ignores the sea
     masked = {
         'stack_velocity': np.where(coh_mask, stack_velocity, np.nan),
         'velocity': np.where(coh_mask, velocity, np.nan),
@@ -808,11 +928,16 @@ def postprocess(
 
 
 def main():
-    """Entrypoint: python postprocess.py PRODUCT_DIR [--out-dir DIR] [--lalo LAT LON ...] [--gnss]."""
+    """Entrypoint: python postprocess.py PRODUCT_DIR [options]; see the module docstring (--help)."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('product_dir', type=Path, help='unzipped SRG SBAS product (or sbas work) directory')
+    parser.add_argument('product_dir', type=Path, help='unzipped SRG product (or sbas/ps work) directory')
     parser.add_argument('--out-dir', type=Path, default=None, help='output root (default: product_dir)')
-    parser.add_argument('--coh-thresh', type=float, default=0.3, help='mean-coherence threshold (default: 0.3)')
+    parser.add_argument(
+        '--coh-thresh',
+        type=float,
+        default=0.3,
+        help='browse maps hide pixels with mean coherence below this (default: 0.3)',
+    )
     parser.add_argument(
         '--lalo',
         type=float,
@@ -820,10 +945,14 @@ def main():
         action='append',
         metavar=('LAT', 'LON'),
         default=None,
-        help='extra time-series pixel, e.g. the volcano; repeat for more (default: peak |velocity| pixel only)',
+        help='add a dispTimeseries pixel, e.g. the volcano; repeatable (the peak |velocity| pixel is always shown)',
     )
-    parser.add_argument('--wavelength', type=float, default=WAVELENGTH_S1, help='radar wavelength (m)')
-    parser.add_argument('--gnss', action='store_true', help='also compare with NGL GNSS (needs internet)')
+    parser.add_argument(
+        '--wavelength', type=float, default=WAVELENGTH_S1, help='radar wavelength in m (default: Sentinel-1)'
+    )
+    parser.add_argument(
+        '--gnss', action='store_true', help='also compare with NGL GNSS sites in the scene (needs internet)'
+    )
     parser.add_argument('--ref-site', default=None, help='GNSS reference site (default: nearest to InSAR ref pixel)')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(message)s')
