@@ -37,6 +37,8 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Updated snaphu from 2.0b0.0.0 to 2.0.7. 
 - Fix bugs in the time series processing.
+- `submit_split_jobs.py` sends `start_date`/`end_date` to SRG_TS jobs only with `--just-ts`; HyP3 rejected every
+  SRG_TS job with them, since the SRG_TS job spec does not have these parameters yet.
 
 ## [0.4.3]
 ### Fixed

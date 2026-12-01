@@ -61,7 +61,7 @@ def submit_ts(
     ignore: list[str],
     bucket: str,
     bucket_prefixes: list[str],
-    dates: list[tuple[str, str]],
+    dates: list[tuple[str, str] | None],
 ) -> hyp3_sdk.Job:
     hyp3 = hyp3_sdk.HyP3(hyp3_url)
     batches = int(len(names) / 100) + 1
@@ -76,17 +76,16 @@ def submit_ts(
         for i in range(ini, fin):
             if names[i] in ignore:
                 continue
-            prepared_job = {
-                'job_type': 'SRG_TS',
-                'job_parameters': {
-                    'bounds': [min_lons[i], min_lats[i], max_lons[i], max_lats[i]],
-                    'process': processes[i],
-                    'tbaseline': tbaselines[i],
-                    'pbaseline': pbaselines[i],
-                    'start_date': dates[i][0],
-                    'end_date': dates[i][1],
-                },
+            parameters = {
+                'bounds': [min_lons[i], min_lats[i], max_lons[i], max_lats[i]],
+                'process': processes[i],
+                'tbaseline': tbaselines[i],
+                'pbaseline': pbaselines[i],
             }
+            window = dates[i]
+            if window is not None:
+                parameters['start_date'], parameters['end_date'] = window
+            prepared_job = {'job_type': 'SRG_TS', 'job_parameters': parameters}
             if names[i] is not None:
                 prepared_job['name'] = names[i]
             if bucket is not None:
@@ -124,7 +123,10 @@ def get_args():
     parser.add_argument(
         '--just-ts',
         action='store_true',
-        help=('If true only the TS job will be submitted'),
+        help=(
+            'If true only the TS job will be submitted, using only the GSLCs from the start to the end date of each '
+            'job (needs the start_date/end_date SRG_TS parameters in HyP3); otherwise it uses all GSLCs in the prefix'
+        ),
     )
     parser.add_argument(
         '--hyp3-deployment',
@@ -185,7 +187,8 @@ def main():
         pbaselines.append(int(pbaseline))
         processes.append(process)
         bucket_prefixes.append(prefix)
-        dates.append((start, end))
+        # the date window is only passed to a time series run on its own; after the GSLC jobs it uses all GSLCs
+        dates.append((start, end) if args.just_ts else None)
 
     if not args.just_gslc and not args.just_ts:
         print('Please wait for the gslc jobs')
