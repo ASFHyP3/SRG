@@ -166,7 +166,7 @@ def compare(h5_dir: Path, out_dir: Path, ref_site: str | None = None, coh_thresh
 
     # velocity map, styled as browse/velocity.png: InSAR and GNSS LOS velocity relative to the reference site
     vel = postprocess.read_h5(h5_dir / 'velocity.h5', 'velocity')
-    coh_mask = postprocess.read_h5(h5_dir / 'avgSpatialCoh.h5', 'coherence') > coh_thresh
+    coh_mask = postprocess.display_mask(h5_dir, coh_thresh)
     shade = postprocess.hillshade(postprocess.read_h5(h5_dir / 'geometryGeo.h5', 'height'))
     ref_lat, ref_lon = gnss[ref_site][:2]
     ry, rx = int(np.clip(round((ref_lat - y0) / dy), 1, naz - 2)), int(np.clip(round((ref_lon - x0) / dx), 1, nr - 2))

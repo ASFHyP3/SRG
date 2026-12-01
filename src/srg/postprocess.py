@@ -494,6 +494,15 @@ def read_h5(path: Path, dataset: str, index=()) -> np.ndarray:
         return f[dataset][index]
 
 
+def display_mask(h5_dir: Path, coh_thresh: float) -> np.ndarray:
+    """Pixels shown in the browse maps: mean coherence > coh_thresh, and land when geometryGeo.h5 has waterMask."""
+    mask = read_h5(h5_dir / 'avgSpatialCoh.h5', 'coherence') > coh_thresh
+    with h5py.File(h5_dir / 'geometryGeo.h5') as f:
+        if 'waterMask' in f:
+            mask &= f['waterMask'][:]
+    return mask
+
+
 def hillshade(dem: np.ndarray, vert_exag: float = 1, azdeg: float = 315, altdeg: float = 45, k: float = 0.75):
     """DEM -> grayscale illumination in [1-k, 1]; k < 1 keeps shaded slopes from going black under the colors."""
     return 1 - k * (1 - mcolors.LightSource(azdeg=azdeg, altdeg=altdeg).hillshade(dem, vert_exag=vert_exag))
@@ -687,10 +696,7 @@ def make_browse(h5_dir: Path, out_dir: Path, coh_thresh: float = 0.3, lalo=None)
     namp = normalize_amp(read_h5(h5_dir / 'avgAmplitude.h5', 'amplitude'))
     height = read_h5(h5_dir / 'geometryGeo.h5', 'height')
     demshade = hillshade(height)
-    coh_mask = coherence > coh_thresh
-    with h5py.File(h5_dir / 'geometryGeo.h5') as f:
-        if 'waterMask' in f:
-            coh_mask &= f['waterMask'][:]  # land only, so the peak pixel and color limits ignore the sea
+    coh_mask = display_mask(h5_dir, coh_thresh)  # also land only, so the peak pixel ignores the sea
     masked = {
         'stack_velocity': np.where(coh_mask, stack_velocity, np.nan),
         'velocity': np.where(coh_mask, velocity, np.nan),
